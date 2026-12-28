@@ -1,0 +1,33 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+
+# Virtual environment
+venv/
+env/
+.venv/
+
+# Large dataset
+maestro-v3.0.0/
+
+# Generated / processed data
+notes.pkl
+
+# Generated music
+generated_music.mid
+test.mid
+
+# TensorFlow / Keras temporary files
+*.h5
+*.ckpt
+*.tmp
+
+# IDE
+.vscode/
+.idea/
+
+# OS
+.DS_Store
+Thumbs.db
