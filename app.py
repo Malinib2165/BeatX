@@ -10,6 +10,48 @@ MODEL_FILE = PROJECT_DIR / "music_model.keras"
 VOCABULARY_FILE = PROJECT_DIR / "vocabulary.pkl"
 OUTPUT_FILE = PROJECT_DIR / "generated_music.mid"
 
+PRESETS = {
+    "Balanced": {
+        "length": 200,
+        "temperature": 1.2,
+        "description": "A versatile starting point for most ideas.",
+    },
+    "Short & focused": {
+        "length": 100,
+        "temperature": 0.9,
+        "description": "A concise sequence with more predictable patterns.",
+    },
+    "Long & adventurous": {
+        "length": 400,
+        "temperature": 1.6,
+        "description": "A longer sequence with more experimental choices.",
+    },
+}
+
+
+def apply_preset():
+    preset = st.session_state.preset
+    if preset == "Custom":
+        return
+
+    st.session_state.generate_length = PRESETS[preset]["length"]
+    st.session_state.temperature = PRESETS[preset]["temperature"]
+
+
+def mark_custom():
+    st.session_state.preset = "Custom"
+
+
+def reset_controls():
+    st.session_state.preset = "Balanced"
+    st.session_state.generate_length = PRESETS["Balanced"]["length"]
+    st.session_state.temperature = PRESETS["Balanced"]["temperature"]
+
+
+st.session_state.setdefault("preset", "Balanced")
+st.session_state.setdefault("generate_length", PRESETS["Balanced"]["length"])
+st.session_state.setdefault("temperature", PRESETS["Balanced"]["temperature"])
+
 
 st.set_page_config(
     page_title="Beat X",
@@ -104,12 +146,37 @@ left, right = st.columns([1.15, 0.85], gap="large")
 
 with left:
     st.markdown("### Create a new beat")
+
+    preset_column, reset_column = st.columns([3, 1])
+    with preset_column:
+        st.selectbox(
+            "Generation preset",
+            options=[*PRESETS, "Custom"],
+            key="preset",
+            on_change=apply_preset,
+        )
+    with reset_column:
+        st.write("")
+        st.button(
+            "Reset",
+            on_click=reset_controls,
+            use_container_width=True,
+            help="Restore the balanced preset and default settings.",
+        )
+
+    if st.session_state.preset == "Custom":
+        st.caption("Custom settings — adjust the sliders below.")
+    else:
+        st.caption(PRESETS[st.session_state.preset]["description"])
+
     generate_length = st.slider(
         "Musical events",
         min_value=50,
         max_value=500,
         value=200,
         step=50,
+        key="generate_length",
+        on_change=mark_custom,
         help="More events create a longer MIDI sequence.",
     )
     temperature = st.slider(
@@ -118,6 +185,8 @@ with left:
         max_value=1.8,
         value=1.2,
         step=0.1,
+        key="temperature",
+        on_change=mark_custom,
         help="Higher values make the model choose less predictable events.",
     )
 

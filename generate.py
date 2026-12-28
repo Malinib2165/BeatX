@@ -1,143 +1,131 @@
 import argparse
-import json
 import pickle
-import random
-import tempfile
-import zipfile
 from pathlib import Path
 
 import numpy as np
-from music21 import chord, note, stream, tempo
-from tensorflow.keras.models import load_model
+from music21 import Music21Exception, note, stream
+from tensorflow import keras
 
 
 PROJECT_DIR = Path(__file__).resolve().parent
 MODEL_FILE = PROJECT_DIR / "music_model.keras"
 VOCABULARY_FILE = PROJECT_DIR / "vocabulary.pkl"
-SEQUENCE_LENGTH = 50
-MODEL_SEQUENCE_LENGTH = 49
 
 
-def remove_incompatible_config(value):
-    if isinstance(value, dict):
-        return {
-            key: remove_incompatible_config(item)
-            for key, item in value.items()
-            if key not in {"input_axes", "output_axes", "quantization_config"}
-        }
-    if isinstance(value, list):
-        return [remove_incompatible_config(item) for item in value]
-    return value
+def load_vocabulary(path):
+    with path.open("rb") as vocabulary_file:
+        vocabulary = pickle.load(vocabulary_file)
+
+    if isinstance(vocabulary, dict):
+        for key in ("token_to_index", "word_to_int", "stoi", "token_to_int"):
+            if key in vocabulary and isinstance(vocabulary[key], dict):
+                vocabulary = vocabulary[key]
+                break
+
+        if all(isinstance(key, str) for key in vocabulary):
+            token_to_index = vocabulary
+        else:
+            token_to_index = {token: index for index, token in vocabulary.items()}
+    elif isinstance(vocabulary, (list, tuple)):
+        token_to_index = {token: index for index, token in enumerate(vocabulary)}
+    else:
+        raise ValueError("Vocabulary must be a dictionary or a sequence.")
+
+    if not token_to_index:
+        raise ValueError("Vocabulary is empty.")
+
+    index_to_token = {index: token for token, index in token_to_index.items()}
+    return token_to_index, index_to_token
 
 
-def load_compatible_model():
-    with tempfile.TemporaryDirectory() as temporary_directory:
-        patched_model = Path(temporary_directory) / "music_model.keras"
-        with zipfile.ZipFile(MODEL_FILE, "r") as source:
-            with zipfile.ZipFile(patched_model, "w") as destination:
-                for item in source.infolist():
-                    data = source.read(item.filename)
-                    if item.filename == "config.json":
-                        config = json.loads(data)
-                        data = json.dumps(
-                            remove_incompatible_config(config),
-                        ).encode("utf-8")
-                    destination.writestr(item, data)
-        return load_model(patched_model)
+def sample_next_token(probabilities, temperature):
+    probabilities = np.asarray(probabilities, dtype=np.float64).reshape(-1)
+    probabilities = np.clip(probabilities, 1e-9, None)
+    probabilities = np.log(probabilities) / temperature
+    probabilities -= probabilities.max()
+    probabilities = np.exp(probabilities)
+    probabilities /= probabilities.sum()
+    return int(np.random.choice(len(probabilities), p=probabilities))
 
 
-def parse_args():
-    parser = argparse.ArgumentParser(description="Generate MIDI with Beat X.")
-    parser.add_argument("--length", type=int, default=200)
-    parser.add_argument("--temperature", type=float, default=1.2)
-    parser.add_argument("--output", type=Path, default=PROJECT_DIR / "generated_music.mid")
-    args = parser.parse_args()
+def generate_indices(model, length, temperature):
+    sequence_length = model.input_shape[1]
+    seed = np.zeros((1, sequence_length), dtype=np.int32)
 
-    if args.length < 1:
-        parser.error("--length must be at least 1")
-    if args.temperature <= 0:
-        parser.error("--temperature must be greater than 0")
-
-    return args
-
-
-def load_vocabulary():
-    with VOCABULARY_FILE.open("rb") as file:
-        vocabulary = pickle.load(file)
-
-    if isinstance(vocabulary, dict) and {
-        "note_to_int",
-        "int_to_note",
-    }.issubset(vocabulary):
-        return vocabulary["note_to_int"], vocabulary["int_to_note"]
-
-    if all(isinstance(value, int) for value in vocabulary.values()):
-        note_to_int = vocabulary
-        return note_to_int, {value: key for key, value in note_to_int.items()}
-
-    if all(isinstance(key, int) for key in vocabulary.keys()):
-        int_to_note = vocabulary
-        return {value: key for key, value in int_to_note.items()}, int_to_note
-
-    raise ValueError("Unknown vocabulary format.")
+    for _ in range(length):
+        prediction = model.predict(seed, verbose=0)
+        if prediction.ndim == 3:
+            prediction = prediction[:, -1, :]
+        probabilities = prediction[0]
+        next_index = sample_next_token(probabilities, temperature)
+        seed = np.roll(seed, -1, axis=1)
+        seed[0, -1] = next_index
+        yield next_index
 
 
-def create_midi(generated_notes, output_file):
-    output = stream.Stream()
-    output.append(tempo.MetronomeMark(number=100))
-    offset = 0.0
-    valid_events = 0
+def token_to_note(token):
+    if not isinstance(token, str):
+        return None
 
-    for item in generated_notes:
+    value = token.strip()
+    if value.lower() in {"rest", "r", "pause"}:
+        return note.Rest(quarterLength=0.5)
+
+    if ":" in value:
+        pitch, duration = value.rsplit(":", 1)
         try:
-            if "." in str(item):
-                musical_item = chord.Chord(str(item).split("."))
-            else:
-                musical_item = note.Note(str(item))
+            return note.Note(pitch, quarterLength=float(duration))
+        except (ValueError, Music21Exception):
+            return None
 
-            musical_item.quarterLength = 0.5
-            output.insert(offset, musical_item)
-            offset += 0.5
-            valid_events += 1
-        except Exception as error:
-            print(f"Skipping invalid event {item}: {error}")
+    try:
+        return note.Note(value, quarterLength=0.5)
+    except (ValueError, Music21Exception):
+        return None
 
-    if valid_events == 0:
-        raise RuntimeError("No valid musical events were created.")
 
-    output.write("midi", fp=str(output_file))
-    print(f"Generated {valid_events} valid musical events.")
-    print(f"MIDI file: {output_file}")
+def write_midi(tokens, output_path):
+    score = stream.Stream()
+    for token in tokens:
+        musical_note = token_to_note(token)
+        if musical_note is not None:
+            score.append(musical_note)
+
+    if not score.notesAndRests:
+        raise ValueError("The model did not produce recognizable musical tokens.")
+
+    score.write("midi", fp=str(output_path))
 
 
 def main():
-    args = parse_args()
-    print("Loading Beat X model...")
-    model = load_compatible_model()
+    parser = argparse.ArgumentParser(description="Generate a MIDI sequence.")
+    parser.add_argument("--length", type=int, default=200)
+    parser.add_argument("--temperature", type=float, default=1.2)
+    parser.add_argument("--output", type=Path, required=True)
+    args = parser.parse_args()
 
-    note_to_int, int_to_note = load_vocabulary()
-    all_notes = list(note_to_int.keys())
-    start_sequence = random.choices(all_notes, k=SEQUENCE_LENGTH)
-    pattern = [note_to_int[musical_note] for musical_note in start_sequence]
-    generated_notes = []
+    if args.length <= 0:
+        parser.error("--length must be greater than zero")
+    if args.temperature <= 0:
+        parser.error("--temperature must be greater than zero")
+    if not MODEL_FILE.exists():
+        parser.error(f"Missing model file: {MODEL_FILE}")
+    if not VOCABULARY_FILE.exists():
+        parser.error(f"Missing vocabulary file: {VOCABULARY_FILE}")
 
-    print(f"Generating {args.length} musical events...")
-    for _ in range(args.length):
-        input_sequence = np.array(
-            pattern[-MODEL_SEQUENCE_LENGTH:],
-            dtype=np.int32,
+    model = keras.models.load_model(MODEL_FILE)
+    _, index_to_token = load_vocabulary(VOCABULARY_FILE)
+
+    if len(index_to_token) != model.output_shape[-1]:
+        raise ValueError(
+            "Vocabulary size does not match the model output size "
+            f"({len(index_to_token)} != {model.output_shape[-1]})."
         )
-        input_sequence = input_sequence.reshape(1, MODEL_SEQUENCE_LENGTH)
-        prediction = np.asarray(model.predict(input_sequence, verbose=0)[0], dtype="float64")
-        prediction = np.log(prediction + 1e-8) / args.temperature
-        prediction = np.exp(prediction - np.max(prediction))
-        probabilities = prediction / np.sum(prediction)
-        predicted_index = int(np.random.choice(len(probabilities), p=probabilities))
-        generated_notes.append(int_to_note[predicted_index])
-        pattern.append(predicted_index)
 
+    indices = generate_indices(model, args.length, args.temperature)
+    tokens = [index_to_token[index] for index in indices]
     args.output.parent.mkdir(parents=True, exist_ok=True)
-    create_midi(generated_notes, args.output)
+    write_midi(tokens, args.output)
 
 
 if __name__ == "__main__":
